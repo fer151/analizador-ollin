@@ -34,7 +34,6 @@ NUM_ESTADOS = 0
 NUM_SIMBOLOS = 0
 
 
-#  1. CONEXIÓN
 def conectar(servidor=SERVIDOR, base=BASE, driver=DRIVER):
     """Abre la conexión a SQL Server con la cuenta de Windows (sin contraseña)."""
     return pyodbc.connect(
