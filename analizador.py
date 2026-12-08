@@ -12,7 +12,27 @@ DRIVER = "ODBC Driver 17 for SQL Server"
 
 INICIAL, ERROR = "q0", "qERR"
 SANGRIA_MULTIPLO = 5
-TIPOS_DATO = {"PR_INTEGER": "INTEGER", "PR_DECIMAL": "DECIMAL", "PR_STRING": "STRING"}
+RESERVADAS = dict(zip(
+    ("START END PRINT READ IF ORIF OTHERWISE ENDIF WHILE FOR DO ENDWHILE ENDFOR "
+     "BREAK CONTINUE CLEAR LOCATE VAR INTEGER DECIMAL STRING TRUE FALSE").split(),
+    (f"PR{numero}" for numero in range(1, 24)),
+))
+TIPOS_DATO = {"PR19": "INTEGER", "PR20": "DECIMAL", "PR21": "STRING"}
+OPERADORES = {
+    "+": "OPA1", "-": "OPA2", "*": "OPA3", "/": "OPA4",
+    "AND": "OL1", "NOT": "OL2", "OR": "OL3",
+    ">": "OPR1", ">=": "OPR2", "<": "OPR3", "<=": "OPR4",
+    "<>": "OPR5", "!=": "OPR5", "==": "OPR6", "=": "POA",
+}
+ESPECIALES = {simbolo: f"CE{numero}" for numero, simbolo in enumerate(
+    ("¡", "@", "#", "$", "%", "^", "&", "*", "(", ")", "{", "}", ":",
+     '"', "'", ";", "?", "\\", ",", ".", "~", "[", "]", "/"), 1
+)}
+SIN_NUMERO = {"SHOWMESSAGE": "PR_SHOW_MESSAGE", "READFILE": "PR_READ_FILE",
+              "WRITEFILE": "PR_WRITE_FILE"}
+CATEGORIAS = {"IDENTIFICADOR": "IDVA", "IDEN": "IDVA", "CN": "CNTNUM", "CONU": "CNTNUM",
+              "CADENA": "CDN", "COMENTARIO": "CMT"}
+ESPECIALES_SUELTOS = ESPECIALES.keys() - {'"'}
 
 Token = namedtuple("Token", "linea columna lexema categoria")
 ErrorLexico = namedtuple("ErrorLexico", "linea columna fragmento texto sugerencia")
@@ -68,6 +88,32 @@ def mayor_lexema(strLinea, intI):
     return tupMejor
 
 
+def _siguiente(linea, inicio):
+    # La Actividad 3 también lista caracteres que faltan en la matriz SQL actual.
+    if linea.startswith("<>", inicio):
+        return inicio + 2, "OPR5"
+    cierre = {"“": "”", "”": "”"}.get(linea[inicio])
+    if cierre:
+        fin = linea.find(cierre, inicio + 1)
+        if fin != -1:
+            return fin + 1, "CDN"
+    reconocido = mayor_lexema(linea, inicio)
+    if reconocido is None and (linea[inicio] in ESPECIALES_SUELTOS or linea[inicio] == "’"):
+        return inicio + 1, ESPECIALES["'" if linea[inicio] == "’" else linea[inicio]]
+    return reconocido
+
+
+def normalizar_token(token):
+    """Traduce categorías de la matriz y de reportes anteriores a las de la Actividad 3."""
+    categoria = CATEGORIAS.get(token.categoria, token.categoria)
+    if categoria not in {"CNTNUM", "CDN", "CMT"}:
+        lexema = token.lexema
+        reservada = "CLEAR" if lexema == "CLEAN" else lexema
+        categoria = (RESERVADAS.get(reservada) or OPERADORES.get(lexema) or
+                     ESPECIALES.get(lexema) or SIN_NUMERO.get(lexema) or categoria)
+    return token._replace(categoria=categoria)
+
+
 def sugerir(fragmento):
     if fragmento.isalpha() and fragmento.islower():
         return f"El lenguaje solo acepta mayúsculas: escriba '{fragmento.upper()}' en lugar de '{fragmento}'."
@@ -86,26 +132,50 @@ def sugerir(fragmento):
 
 
 def analizar(strCadena):
+    if matTransicion is None:
+        inicializar()
     lstTokens, lstErrores = [], []
-    for intNum, strLinea in enumerate(strCadena.splitlines() or [""], 1):
+    bloque = None
+    for intNum, strLinea in enumerate(strCadena.split("\n"), 1):
+        strLinea = strLinea.removesuffix("\r")
         intI = 0
         while intI < len(strLinea):
+            if bloque or strLinea.startswith("/*", intI):
+                inicio = intI + (0 if bloque else 2)
+                if bloque is None:
+                    bloque = (intNum, intI, strLinea)
+                else:
+                    intI = len(strLinea) - len(strLinea.lstrip(" \t"))
+                cierre = strLinea.find("*/", inicio)
+                intFin = len(strLinea) if cierre == -1 else cierre + 2
+                if intI < intFin:
+                    lstTokens.append(Token(intNum, intI + 1, strLinea[intI:intFin], "CMT"))
+                if cierre != -1:
+                    bloque = None
+                intI = intFin
+                continue
+            if strLinea.startswith("//", intI):
+                lstTokens.append(Token(intNum, intI + 1, strLinea[intI:], "CMT"))
+                break
             if strLinea[intI] in (" ", "\t"):
                 intI += 1
                 continue
-            m = mayor_lexema(strLinea, intI)
+            m = _siguiente(strLinea, intI)
             if m is None:
                 j = intI + 1
-                while j < len(strLinea) and strLinea[j] not in (" ", "\t") and mayor_lexema(strLinea, j) is None:
+                while j < len(strLinea) and strLinea[j] not in (" ", "\t") and _siguiente(strLinea, j) is None:
                     j += 1
                 fragmento = strLinea[intI:j]
                 lstErrores.append(ErrorLexico(intNum, intI + 1, fragmento, strLinea, sugerir(fragmento)))
                 intI = j
                 continue
             intFin, strCategoria = m
-            if strCategoria != "COMENTARIO":
-                lstTokens.append(Token(intNum, intI + 1, strLinea[intI:intFin], strCategoria))
+            lstTokens.append(normalizar_token(Token(intNum, intI + 1, strLinea[intI:intFin], strCategoria)))
             intI = intFin
+    if bloque is not None:
+        linea, indice, texto = bloque
+        lstErrores.append(ErrorLexico(linea, indice + 1, "/*", texto, "Falta cerrar el comentario con */."))
+        lstTokens = [t for t in lstTokens if (t.linea, t.columna) < (linea, indice + 1)]
     return {
         "tokens": lstTokens,
         "errores": lstErrores,
@@ -127,21 +197,22 @@ def asignar_valores(lstTabla, nombre, tipo=None, valor=None):
 
 
 def construir_tabla(lstTokens, lstErrores=()):
+    lstTokens = [t for t in lstTokens if t.categoria != "CMT"]
     errores_pos = {(e.linea, e.columna) for e in lstErrores}
     lstTabla = []
     for t in lstTokens:
-        if t.categoria == "IDENTIFICADOR" and not buscar(lstTabla, t.lexema):
+        if t.categoria == "IDVA" and not buscar(lstTabla, t.lexema):
             lstTabla.append({"numero": len(lstTabla) + 1, "nombre": t.lexema,
                              "tipo": "sin declarar", "valor": "", "linea": t.linea})
     for k, t in enumerate(lstTokens):
-        if t.categoria != "IDENTIFICADOR":
+        if t.categoria != "IDVA":
             continue
         tipo = None
-        if k >= 2 and lstTokens[k - 2].categoria == "PR_VAR" and lstTokens[k - 1].categoria in TIPOS_DATO:
+        if k >= 2 and lstTokens[k - 2].categoria == "PR18" and lstTokens[k - 1].categoria in TIPOS_DATO:
             tipo = TIPOS_DATO[lstTokens[k - 1].categoria]
         valor = None
-        if (k + 2 < len(lstTokens) and lstTokens[k + 1].categoria == "ASIGNACION"
-                and lstTokens[k + 2].categoria in ("CN", "CADENA")
+        if (k + 2 < len(lstTokens) and lstTokens[k + 1].categoria == "POA"
+                and lstTokens[k + 2].categoria in ("CNTNUM", "CDN")
                 and lstTokens[k + 1].linea == t.linea and lstTokens[k + 2].linea == t.linea
                 and not _hay_error_entre(t, lstTokens[k + 1], errores_pos)):
             valor = lstTokens[k + 2].lexema
@@ -149,8 +220,66 @@ def construir_tabla(lstTokens, lstErrores=()):
     return lstTabla
 
 
+def tokens_por_linea(texto, tokens, errores=()):
+    """Mantiene saltos e indentación y separa los códigos de lexemas contiguos."""
+    lineas = texto.split("\n") if texto is not None else [""] * max(
+        (t.linea for t in tokens), default=1)
+    segmentos = [[] for _ in lineas]
+    for t in tokens:
+        segmentos[t.linea - 1].append((t.columna - 1, len(t.lexema), t.categoria))
+    for e in errores:
+        segmentos[e.linea - 1].append((e.columna - 1, len(e.fragmento), "ERROR"))
+    for i, tramos in enumerate(segmentos):
+        cursor, partes = 0, []
+        for inicio, largo, clave in sorted(tramos):
+            hueco = lineas[i][cursor:inicio] if texto is not None else " " * (inicio - cursor)
+            partes.append(hueco or (" " if partes else ""))
+            partes.append(clave)
+            cursor = inicio + largo
+        partes.append(lineas[i][cursor:])
+        lineas[i] = "".join(partes)
+    return "\n".join(lineas)
+
+
 def _hay_error_entre(a, b, posiciones):
     return any(linea == a.linea and a.columna < col < b.columna for linea, col in posiciones)
+
+
+def _tipo_lexema(token):
+    categoria = token.categoria
+    if categoria.startswith("PR"):
+        return "Palabra reservada"
+    if categoria.startswith("OPA") or categoria == ESPECIALES["^"]:
+        return "Operador aritmético"
+    if categoria.startswith("OPR"):
+        return "Operador relacional"
+    if categoria.startswith("OL"):
+        return "Operador lógico"
+    if categoria.startswith("CE"):
+        return "Delimitador" if token.lexema in {"(", ")", "{", "}", "[", "]", ",", ";"} else "Carácter especial"
+    return {
+        "IDVA": "Identificador",
+        "CNTNUM": "Constante numérica",
+        "CDN": "Cadena",
+        "POA": "Operador de asignación",
+    }.get(categoria, categoria)
+
+
+def filas_tabla(tokens, simbolos):
+    """Clasifica los lexemas únicos sin perder los valores de las variables."""
+    valores = {simbolo["nombre"]: simbolo["valor"] for simbolo in simbolos}
+    filas = {}
+    for token in tokens:
+        if token.categoria == "CMT" or token.lexema in filas:
+            continue
+        filas[token.lexema] = {
+            "numero": len(filas) + 1,
+            "nombre": token.lexema,
+            "tipo": _tipo_lexema(token),
+            "valor": valores.get(token.lexema, "") if token.categoria == "IDVA" else "",
+            "linea": token.linea,
+        }
+    return list(filas.values())
 
 
 def buscar(lstTabla, strCadena, modo="exacta"):
@@ -175,7 +304,7 @@ def revisar_sangrias(strCadena):
 
 
 UML_MERMAID = """classDiagram
-    class Ventana { +abrir() +analizar() +guardar_uml() +buscar_simbolo() }
+    class Ventana { +abrir() +analizar() +analizar_sintaxis() +guardar_uml() }
     class Analizador { +inicializar() +analizar(texto) +reporte(texto) }
     class MatrizTransicion { +cargar_desde_bd(con) +paso(estado, c) +mayor_lexema(linea, i) }
     class TablaSimbolos { +construir_tabla(tokens) +buscar(tabla, texto, modo) }
@@ -213,15 +342,27 @@ def _linea_con_marca(texto_linea, columna, fragmento):
     return f"      | {texto_linea}\n      | {' ' * (columna - 1)}{'^' * len(fragmento)}"
 
 
-def reporte(strCadena):
-    if matTransicion is None:
-        inicializar()
-    r = analizar(strCadena)
+def formatear_tokens(tokens):
+    filas = [f"ARCHIVO DE TOKENS ({len(tokens)})"]
+    filas.extend(f"  línea {t.linea:>3}, col {t.columna:>3}: {t.categoria:<26} {t.lexema}" for t in tokens)
+    return "\n".join(filas)
+
+
+def formatear_tabla(tokens, simbolos):
+    filas = filas_tabla(tokens, simbolos)
+    salida = [f"TABLA DE SÍMBOLOS ({len(filas)})",
+              f"  {'Nº':>3}  {'NOMBRE':<20} {'TIPO':<23} {'VALOR':<12} LÍNEA"]
+    salida.extend(f"  {s['numero']:>3}  {s['nombre']:<20} {s['tipo']:<23} {s['valor']:<12} {s['linea']}"
+                  for s in filas)
+    return "\n".join(salida)
+
+
+def reporte(strCadena, resultado=None):
+    r = analizar(strCadena) if resultado is None else resultado
     out = [NOMBRE, f"Autores: {AUTORES}",
            f"Matriz: {NUM_ESTADOS} estados, {NUM_SIMBOLOS} símbolos (base {BASE})", ""]
 
-    out.append(f"ARCHIVO DE TOKENS ({len(r['tokens'])})")
-    out += [f"  línea {t.linea:>3}, col {t.columna:>3}: {t.categoria:<26} {t.lexema}" for t in r["tokens"]]
+    out.append(formatear_tokens(r["tokens"]))
 
     out.append(f"\nERRORES LÉXICOS ({len(r['errores'])})")
     for e in r["errores"]:
@@ -234,10 +375,7 @@ def reporte(strCadena):
     out.append(f"\nADVERTENCIAS DE TABULACIÓN ({len(r['tabulacion'])})")
     out += [f"  {a}" for a in r["tabulacion"]] or ["  Sin advertencias."]
 
-    out.append(f"\nTABLA DE SÍMBOLOS ({len(r['simbolos'])})")
-    out.append(f"  {'Nº':>3}  {'NOMBRE':<20} {'TIPO DE DATO':<14} {'VALOR':<12} LÍNEA")
-    out += [f"  {s['numero']:>3}  {s['nombre']:<20} {s['tipo']:<14} {s['valor']:<12} {s['linea']}"
-            for s in r["simbolos"]]
+    out.append("\n" + formatear_tabla(r["tokens"], r["simbolos"]))
 
     out.append("\nDIAGRAMA UML DEL ANÁLISIS (Mermaid)")
     out.append(diagrama_uml())
