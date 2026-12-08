@@ -222,7 +222,7 @@ class Ventana:
             self.reporte_lexico = "\n\n".join((
                 az.formatear_tokens(tokens),
                 "ERRORES LÉXICOS (0)\n  Sin errores léxicos.",
-                az.formatear_tabla(tokens, self.ultimo["simbolos"]),
+                az.formatear_tabla(self.ultimo["simbolos"]),
             ))
             self.programa.tag_remove("error", "1.0", "end")
             self._mostrar_lexico(self.ultimo, None)
@@ -237,7 +237,7 @@ class Ventana:
                             for e in errores)
         self._poner(self.errores_lexicos, detalle or "Sin errores léxicos.")
         self.tabla.delete(*self.tabla.get_children())
-        for simbolo in az.filas_tabla(resultado["tokens"], resultado["simbolos"]):
+        for simbolo in resultado["simbolos"]:
             valores = tuple(simbolo[campo] for campo in ("numero", "nombre", "tipo", "valor", "linea"))
             self.tabla.insert("", "end", values=valores)
 

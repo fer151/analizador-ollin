@@ -7,6 +7,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple
 
+from reglas_lexicas import IDENTIFICADOR_OLLIN
 
 # Cada cadena es una ruta de izquierda a derecha. ? = opcional; * = repetible.
 RULES = {
@@ -71,7 +72,6 @@ ESPERADO = {"IDEN": "un identificador", "CONU": "un número",
             "FIN_LINEA": "un salto de línea", "END_LINEA": "END en una línea propia",
             "ID_CON_GUION": "un identificador que empiece con '_' y use A–Z, 0–9 o '_'",
             "CONDICION_LOGICA": "una expresión lógica", "OPR": "un operador relacional"}
-IDENTIFICADOR_OLLIN = re.compile(r"_[A-Z0-9_]*")
 FILA_TOKEN = re.compile(r"\s*línea\s+([1-9]\d*),\s+col\s+([1-9]\d*):\s+(\S+)( +.*)")
 CABECERA_TOKENS = re.compile(r"ARCHIVO DE TOKENS \((\d+)\)")
 CABECERA_ERRORES = re.compile(r"ERRORES LÉXICOS \((\d+)\)")

@@ -1,7 +1,10 @@
 import re
 from collections import namedtuple
+from difflib import get_close_matches
 
 import pyodbc
+
+from reglas_lexicas import IDENTIFICADOR_OLLIN
 
 NOMBRE = "Analizador léxico OLLIN"
 AUTORES = "Daniela Espinosa; Fernando Campos; Karla Villa"
@@ -17,6 +20,8 @@ RESERVADAS = dict(zip(
      "BREAK CONTINUE CLEAR LOCATE VAR INTEGER DECIMAL STRING TRUE FALSE").split(),
     (f"PR{numero}" for numero in range(1, 24)),
 ))
+RESERVADAS["CLEAN"] = RESERVADAS["CLEAR"]
+RESERVADAS["PAUSE"] = "PR500"
 TIPOS_DATO = {"PR19": "INTEGER", "PR20": "DECIMAL", "PR21": "STRING"}
 OPERADORES = {
     "+": "OPA1", "-": "OPA2", "*": "OPA3", "/": "OPA4",
@@ -28,11 +33,15 @@ ESPECIALES = {simbolo: f"CE{numero}" for numero, simbolo in enumerate(
     ("¡", "@", "#", "$", "%", "^", "&", "*", "(", ")", "{", "}", ":",
      '"', "'", ";", "?", "\\", ",", ".", "~", "[", "]", "/"), 1
 )}
-SIN_NUMERO = {"SHOWMESSAGE": "PR_SHOW_MESSAGE", "READFILE": "PR_READ_FILE",
-              "WRITEFILE": "PR_WRITE_FILE"}
+SIN_NUMERO = {
+    "SHOWMESSAGE": "PR_SHOW_MESSAGE", "READFILE": "PR_READ_FILE",
+    "WRITEFILE": "PR_WRITE_FILE", "FUNCTION": "PR_FUNCTION", "RETURN": "PR_RETURN",
+    "SHOW_MESSAGE": "PR_SHOW_MESSAGE", "READ_FILE": "PR_READ_FILE", "WRITE_FILE": "PR_WRITE_FILE",
+}
 CATEGORIAS = {"IDENTIFICADOR": "IDVA", "IDEN": "IDVA", "CN": "CNTNUM", "CONU": "CNTNUM",
               "CADENA": "CDN", "COMENTARIO": "CMT"}
 ESPECIALES_SUELTOS = ESPECIALES.keys() - {'"'}
+PALABRA = re.compile(r"[^\W\d]\w*")
 
 Token = namedtuple("Token", "linea columna lexema categoria")
 ErrorLexico = namedtuple("ErrorLexico", "linea columna fragmento texto sugerencia")
@@ -89,6 +98,14 @@ def mayor_lexema(strLinea, intI):
 
 
 def _siguiente(linea, inicio):
+    palabra = PALABRA.match(linea, inicio)
+    if palabra:
+        lexema = palabra.group()
+        categoria = RESERVADAS.get(lexema) or SIN_NUMERO.get(lexema) or OPERADORES.get(lexema)
+        if categoria is None and IDENTIFICADOR_OLLIN.fullmatch(lexema):
+            categoria = "IDVA"
+        # Consume la palabra completa aunque sea inválida, sin rescatar prefijos.
+        return palabra.end(), categoria
     # La Actividad 3 también lista caracteres que faltan en la matriz SQL actual.
     if linea.startswith("<>", inicio):
         return inicio + 2, "OPR5"
@@ -108,15 +125,23 @@ def normalizar_token(token):
     categoria = CATEGORIAS.get(token.categoria, token.categoria)
     if categoria not in {"CNTNUM", "CDN", "CMT"}:
         lexema = token.lexema
-        reservada = "CLEAR" if lexema == "CLEAN" else lexema
-        categoria = (RESERVADAS.get(reservada) or OPERADORES.get(lexema) or
+        categoria = (RESERVADAS.get(lexema) or OPERADORES.get(lexema) or
                      ESPECIALES.get(lexema) or SIN_NUMERO.get(lexema) or categoria)
     return token._replace(categoria=categoria)
 
 
 def sugerir(fragmento):
-    if fragmento.isalpha() and fragmento.islower():
-        return f"El lenguaje solo acepta mayúsculas: escriba '{fragmento.upper()}' en lugar de '{fragmento}'."
+    if PALABRA.fullmatch(fragmento):
+        mayusculas = fragmento.upper()
+        reservadas = RESERVADAS.keys() | SIN_NUMERO.keys() | {"AND", "NOT", "OR"}
+        if mayusculas != fragmento and (mayusculas in reservadas or IDENTIFICADOR_OLLIN.fullmatch(mayusculas)):
+            return f"Escriba '{mayusculas}' en mayúsculas."
+        if not fragmento.startswith("_"):
+            coincidencias = get_close_matches(mayusculas, sorted(reservadas), n=1, cutoff=.75)
+            if coincidencias:
+                return f"¿Quiso escribir la palabra reservada '{coincidencias[0]}'?"
+            return "Palabra desconocida. Los identificadores deben comenzar con '_'."
+        return "Después de '_' use letras mayúsculas, dígitos o guiones bajos."
     c = fragmento[0]
     if c.isdigit():
         return "Número mal formado. Ejemplos válidos: 10, 3.14, 2.5E3."
@@ -170,7 +195,11 @@ def analizar(strCadena):
                 intI = j
                 continue
             intFin, strCategoria = m
-            lstTokens.append(normalizar_token(Token(intNum, intI + 1, strLinea[intI:intFin], strCategoria)))
+            lexema = strLinea[intI:intFin]
+            if strCategoria is None:
+                lstErrores.append(ErrorLexico(intNum, intI + 1, lexema, strLinea, sugerir(lexema)))
+            else:
+                lstTokens.append(normalizar_token(Token(intNum, intI + 1, lexema, strCategoria)))
             intI = intFin
     if bloque is not None:
         linea, indice, texto = bloque
@@ -245,43 +274,6 @@ def _hay_error_entre(a, b, posiciones):
     return any(linea == a.linea and a.columna < col < b.columna for linea, col in posiciones)
 
 
-def _tipo_lexema(token):
-    categoria = token.categoria
-    if categoria.startswith("PR"):
-        return "Palabra reservada"
-    if categoria.startswith("OPA") or categoria == ESPECIALES["^"]:
-        return "Operador aritmético"
-    if categoria.startswith("OPR"):
-        return "Operador relacional"
-    if categoria.startswith("OL"):
-        return "Operador lógico"
-    if categoria.startswith("CE"):
-        return "Delimitador" if token.lexema in {"(", ")", "{", "}", "[", "]", ",", ";"} else "Carácter especial"
-    return {
-        "IDVA": "Identificador",
-        "CNTNUM": "Constante numérica",
-        "CDN": "Cadena",
-        "POA": "Operador de asignación",
-    }.get(categoria, categoria)
-
-
-def filas_tabla(tokens, simbolos):
-    """Clasifica los lexemas únicos sin perder los valores de las variables."""
-    valores = {simbolo["nombre"]: simbolo["valor"] for simbolo in simbolos}
-    filas = {}
-    for token in tokens:
-        if token.categoria == "CMT" or token.lexema in filas:
-            continue
-        filas[token.lexema] = {
-            "numero": len(filas) + 1,
-            "nombre": token.lexema,
-            "tipo": _tipo_lexema(token),
-            "valor": valores.get(token.lexema, "") if token.categoria == "IDVA" else "",
-            "linea": token.linea,
-        }
-    return list(filas.values())
-
-
 def buscar(lstTabla, strCadena, modo="exacta"):
     if modo == "prefijo":
         return [s for s in lstTabla if s["nombre"].startswith(strCadena)]
@@ -348,12 +340,11 @@ def formatear_tokens(tokens):
     return "\n".join(filas)
 
 
-def formatear_tabla(tokens, simbolos):
-    filas = filas_tabla(tokens, simbolos)
-    salida = [f"TABLA DE SÍMBOLOS ({len(filas)})",
+def formatear_tabla(simbolos):
+    salida = [f"TABLA DE SÍMBOLOS ({len(simbolos)})",
               f"  {'Nº':>3}  {'NOMBRE':<20} {'TIPO':<23} {'VALOR':<12} LÍNEA"]
     salida.extend(f"  {s['numero']:>3}  {s['nombre']:<20} {s['tipo']:<23} {s['valor']:<12} {s['linea']}"
-                  for s in filas)
+                  for s in simbolos)
     return "\n".join(salida)
 
 
@@ -375,7 +366,7 @@ def reporte(strCadena, resultado=None):
     out.append(f"\nADVERTENCIAS DE TABULACIÓN ({len(r['tabulacion'])})")
     out += [f"  {a}" for a in r["tabulacion"]] or ["  Sin advertencias."]
 
-    out.append("\n" + formatear_tabla(r["tokens"], r["simbolos"]))
+    out.append("\n" + formatear_tabla(r["simbolos"]))
 
     out.append("\nDIAGRAMA UML DEL ANÁLISIS (Mermaid)")
     out.append(diagrama_uml())
